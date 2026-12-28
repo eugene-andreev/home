@@ -11,11 +11,11 @@ from flask import Flask, request, jsonify, Response
 from zeroconf import ServiceInfo, Zeroconf
 
 # ================= CONFIGURATION =================
-REAL_SHELLY_IP = "192.168.1.50"   # IP address of your real Shelly Pro 3EM
-WRAPPER_IP = "192.168.1.100"      # IP address of the device running this script
-LOG_INTERVAL = 5.0                # Run your custom logic/logging every 5 seconds
-HTTP_PORT = 80                    # Solakon ONE strictly requires HTTP port 80
-UDP_PORTS = [1010, 2220]          # Shelly RPC over UDP ports used by Solakon ONE
+REAL_SHELLY_IP = "192.168.0.20"
+WRAPPER_IP = "192.168.0.21"
+LOG_INTERVAL = 5.0
+HTTP_PORT = 80
+UDP_PORTS = [1010, 2220]
 # =================================================
 
 logging.basicConfig(
@@ -26,80 +26,92 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 app = Flask(__name__)
-
-# Shared session for connection reuse across HTTP proxy and background worker
 http_session = requests.Session()
+
+_POWER_KEYS = frozenset({"total_act_power", "a_act_power", "b_act_power", "c_act_power"})
+_EM_RPC_METHODS = frozenset({"EM.GetStatus", "Shelly.GetStatus"})
+EMA_ALPHA: float = 2.0 / (5 + 1)
 
 
 class MeterSnapshot:
-    """Thread-safe container for the latest unmodified Shelly readings."""
+    """
+    One-shot cache for a single poll cycle.
+
+    update() stores fresh real-meter data, computes the EMA, and resets the
+    consumed flag. consume() returns the cached EM data exactly once per cycle;
+    every subsequent call returns (None, False) so the caller zeroes out the
+    power fields. peek_* methods return data without consuming.
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
-        self.em: Optional[dict] = None
-        self.status: Optional[dict] = None
+        self._em: Optional[dict] = None
+        self._status: Optional[dict] = None
+        self._consumed: bool = True
+        self._ema: Optional[float] = None
 
-    def capture(self, em: dict, status: Optional[dict] = None) -> None:
+    def update(self, em: dict, status: Optional[dict] = None) -> None:
+        real_total = float(em.get("total_act_power", 0.0))
         with self._lock:
-            self.em = em
+            if self._ema is None:
+                self._ema = real_total
+            else:
+                self._ema = EMA_ALPHA * real_total + (1 - EMA_ALPHA) * self._ema
+            self._em = copy.deepcopy(em)
             if status is not None:
-                self.status = status
+                self._status = copy.deepcopy(status)
+            self._consumed = False
 
-    def take(self) -> tuple[Optional[dict], Optional[dict]]:
-        """Returns a deep copy of the current snapshot and resets both fields."""
+    def consume(self) -> tuple[Optional[dict], bool]:
+        """Return (em_copy, is_fresh). is_fresh=False → caller should zero out."""
         with self._lock:
-            em_copy = copy.deepcopy(self.em)
-            status_copy = copy.deepcopy(self.status)
-            self.em = None
-            self.status = None
-        return em_copy, status_copy
+            if self._em is None or self._consumed:
+                return None, False
+            self._consumed = True
+            return copy.deepcopy(self._em), True
+
+    def peek_em(self) -> Optional[dict]:
+        """Return a copy of the cached EM data without consuming."""
+        with self._lock:
+            return copy.deepcopy(self._em)
+
+    def peek_status(self) -> Optional[dict]:
+        """Return a copy of the cached full Shelly status without consuming."""
+        with self._lock:
+            return copy.deepcopy(self._status)
+
+    @property
+    def ema(self) -> Optional[float]:
+        with self._lock:
+            return self._ema
 
 
 snapshot = MeterSnapshot()
 
 
 def on_every_5_seconds(em_data: dict, full_status: Optional[dict]) -> None:
-    """
-    Runs once every 5 seconds using the freshest unmodified data from your Shelly.
-    Use this for console logging, MQTT publishing, database writes, etc.
-    """
     real_total = em_data.get("total_act_power", 0.0)
     phase_a = em_data.get("a_act_power", 0.0)
     phase_b = em_data.get("b_act_power", 0.0)
     phase_c = em_data.get("c_act_power", 0.0)
-
     log.info(
-        "[5s DATA] Real Total: %.1fW (A: %.1fW, B: %.1fW, C: %.1fW)",
-        real_total, phase_a, phase_b, phase_c,
+        "[5s DATA] Real Total: %.1fW (A: %.1fW, B: %.1fW, C: %.1fW)  EMA: %.1fW",
+        real_total, phase_a, phase_b, phase_c, snapshot.ema or 0.0,
     )
 
 
 def calculate_new_total_power(real_total: float) -> float:
-    """
-    Define your override logic for overall power consumption (in Watts).
-    Positive = grid import (consumption), Negative = grid export (feed-in).
-    """
-    # EXAMPLE 1: Add a +50W offset (e.g., to keep a small grid import buffer)
-    return real_total + 50.0
-
-    # EXAMPLE 2: Force a fixed consumption value
-    # return 250.0
+    ema = snapshot.ema
+    return ema if ema is not None else real_total
 
 
 def patch_em_dict(em_data: dict) -> None:
-    """
-    Updates total_act_power and distributes the delta proportionally across all
-    phases so their sum continues to equal total_act_power.
-    """
     if "total_act_power" not in em_data:
         return
-
     old_total = float(em_data["total_act_power"])
     new_total = float(calculate_new_total_power(old_total))
     diff = new_total - old_total
-
     em_data["total_act_power"] = round(new_total, 2)
-
     phase_keys = [k for k in ("a_act_power", "b_act_power", "c_act_power") if k in em_data]
     if phase_keys:
         if old_total != 0.0:
@@ -112,64 +124,72 @@ def patch_em_dict(em_data: dict) -> None:
                 em_data[key] = round(float(em_data[key]) + per_phase, 2)
 
 
+def _zero_power_fields(em_data: dict) -> None:
+    for key in _POWER_KEYS:
+        if key in em_data:
+            em_data[key] = 0.0
+
+
+def _apply_snapshot_to_em(em_data: dict) -> None:
+    cached_em, is_fresh = snapshot.consume()
+    if not is_fresh:
+        _zero_power_fields(em_data)
+        log.debug("[CACHE] Already consumed this cycle — returning zero power")
+    else:
+        patch_em_dict(cached_em)
+        for key in _POWER_KEYS:
+            if key in cached_em:
+                em_data[key] = cached_em[key]
+
+
 def _flip_last_char(s: str) -> str:
     return s[:-1] + ("0" if s[-1] != "0" else "1")
 
 
 def modify_shelly_payload(payload: dict | list) -> None:
-    """Captures raw data for the 5s worker, then applies overrides in-place."""
     if isinstance(payload, list):
         for item in payload:
             modify_shelly_payload(item)
         return
-
     if not isinstance(payload, dict):
         return
 
-    # Case 1: JSON-RPC envelope (POST /rpc or UDP RPC)
     if "result" in payload and isinstance(payload["result"], dict):
         modify_shelly_payload(payload["result"])
 
-    # Case 2: Shelly.GetStatus response ("em:0" nested object)
     if "em:0" in payload and isinstance(payload["em:0"], dict):
-        snapshot.capture(em=copy.deepcopy(payload["em:0"]), status=copy.deepcopy(payload))
-        patch_em_dict(payload["em:0"])
-
-    # Case 3: Direct EM.GetStatus response
+        _apply_snapshot_to_em(payload["em:0"])
     elif "total_act_power" in payload:
-        snapshot.capture(em=copy.deepcopy(payload))
-        patch_em_dict(payload)
+        _apply_snapshot_to_em(payload)
 
-    # Case 4: Distinct ID so the wrapper doesn't collide with the physical Shelly
     if "id" in payload and isinstance(payload["id"], str) and payload["id"].startswith("shellypro3em-"):
         payload["id"] = _flip_last_char(payload["id"])
 
 
+def _get_rpc_method(path: str, body: Optional[dict]) -> Optional[str]:
+    """Extract the RPC method name from either a GET path or a POST JSON-RPC body."""
+    if path.startswith("rpc/"):
+        return path[4:]
+    if body:
+        return body.get("method")
+    return None
+
+
 # ---------------- 5-SECOND BACKGROUND WORKER ----------------
 def five_second_worker():
-    """
-    Processes real meter data every 5 seconds by piggybacking on Solakon's live polls.
-    Falls back to an active HTTP request only when Solakon is idle/asleep.
-    """
     status_url = f"http://{REAL_SHELLY_IP}/rpc/Shelly.GetStatus"
 
     while True:
         start_time = time.monotonic()
-
-        em_copy, status_copy = snapshot.take()  # resets both em and status
-
-        # Fallback: actively poll Shelly if no live traffic occurred in the last 5s
-        if em_copy is None:
-            try:
-                resp = http_session.get(status_url, timeout=2)
-                resp.raise_for_status()
-                status_copy = resp.json()
-                em_copy = status_copy.get("em:0", {})
-            except Exception as e:
-                log.error("[5s POLL ERROR] Failed to query Shelly: %s", e)
-
-        if em_copy is not None:
-            on_every_5_seconds(em_copy, status_copy)
+        try:
+            resp = http_session.get(status_url, timeout=2)
+            resp.raise_for_status()
+            status = resp.json()
+            em = status.get("em:0", {})
+            snapshot.update(em, status)
+            on_every_5_seconds(em, status)
+        except Exception as e:
+            log.error("[5s POLL ERROR] Failed to query Shelly: %s", e)
 
         elapsed = time.monotonic() - start_time
         time.sleep(max(0.1, LOG_INTERVAL - elapsed))
@@ -185,6 +205,19 @@ _HOP_BY_HOP = frozenset({
 @app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
 @app.route("/<path:path>", methods=["GET", "POST"])
 def http_proxy(path):
+    body = request.get_json(silent=True)
+    rpc_method = _get_rpc_method(path, body)
+
+    # Serve EM-data RPCs from cache — avoids concurrent requests to the Shelly
+    # which overload its small HTTP server and cause 502s.
+    if rpc_method in _EM_RPC_METHODS:
+        cached = snapshot.peek_status() if rpc_method == "Shelly.GetStatus" else snapshot.peek_em()
+        if cached is not None:
+            response = {"id": (body or {}).get("id", 1), "result": cached} if body else cached
+            modify_shelly_payload(response)
+            return jsonify(response), 200
+        # Cache empty (startup race) — fall through to real proxy below
+
     target_url = f"http://{REAL_SHELLY_IP}/{path}"
     forward_headers = {k: v for k, v in request.headers if k.lower() not in _HOP_BY_HOP}
 
@@ -198,7 +231,7 @@ def http_proxy(path):
                 target_url,
                 params=request.args,
                 headers=forward_headers,
-                json=request.get_json(silent=True),
+                json=body,
                 data=None if request.is_json else request.data,
                 timeout=2,
             )
@@ -254,7 +287,6 @@ def udp_proxy_worker(port: int):
 
 # ---------------- mDNS ADVERTISEMENT ----------------
 def start_mdns() -> tuple[Zeroconf, ServiceInfo]:
-    """Advertises the wrapper on the local network so the Solakon app discovers it."""
     try:
         info = http_session.get(f"http://{REAL_SHELLY_IP}/shelly", timeout=3).json()
         real_id = info.get("id", "shellypro3em-wrapper")
@@ -277,14 +309,11 @@ def start_mdns() -> tuple[Zeroconf, ServiceInfo]:
 
 
 if __name__ == "__main__":
-    # 1. Start the 5-second background worker
     threading.Thread(target=five_second_worker, daemon=True).start()
 
-    # 2. Start UDP RPC listeners
     for p in UDP_PORTS:
         threading.Thread(target=udp_proxy_worker, args=(p,), daemon=True).start()
 
-    # 3. Advertise via mDNS
     zeroconf_instance, zeroconf_service = start_mdns()
 
     try:
@@ -293,4 +322,3 @@ if __name__ == "__main__":
     finally:
         zeroconf_instance.unregister_service(zeroconf_service)
         zeroconf_instance.close()
---- done ---
