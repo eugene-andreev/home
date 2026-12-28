@@ -8,10 +8,11 @@ import requests
 from flask import Flask, request, jsonify, Response
 
 # ================= CONFIGURATION =================
-REAL_SHELLY_IP = "192.168.0.55"
+REAL_SHELLY_IP = "192.168.0.57"
 
 LOG_INTERVAL = 5.0
 HTTP_PORT = 80
+UNREACHABLE_POWER = -10.0
 # =================================================
 
 logging.basicConfig(
@@ -25,100 +26,74 @@ app = Flask(__name__)
 http_session = requests.Session()
 
 _POWER_KEYS = frozenset({"total_act_power", "a_act_power", "b_act_power", "c_act_power"})
-EMA_ALPHA: float = 2.0 / (5 + 1)
+_ZERO_EM = {"total_act_power": 0.0, "a_act_power": 0.0, "b_act_power": 0.0, "c_act_power": 0.0}
+_UNREACHABLE_EM = {
+    "total_act_power": UNREACHABLE_POWER,
+    "a_act_power": round(UNREACHABLE_POWER / 3, 2),
+    "b_act_power": round(UNREACHABLE_POWER / 3, 2),
+    "c_act_power": round(UNREACHABLE_POWER / 3, 2),
+}
 
 
 class MeterSnapshot:
     """
-    One-shot cache for a single poll cycle.
-
-    update() stores fresh real-meter data, computes the EMA, and resets the
-    consumed flag. consume() returns the cached EM data exactly once per cycle;
-    every subsequent call returns (None, False) so the caller zeroes out the
-    power fields. peek_em() returns data without consuming.
+    One-shot cache for a single poll cycle with three distinct states:
+      fresh       — real data available, not yet consumed this cycle
+      consumed    — real data was already served this cycle → caller returns 0W
+      unreachable — last poll failed → caller returns UNREACHABLE_POWER
     """
 
     def __init__(self):
         self._lock = threading.Lock()
         self._em: Optional[dict] = None
         self._consumed: bool = True
-        self._ema: Optional[float] = None
+        self._unreachable: bool = True  # stays True until first successful poll
 
     def update(self, em: dict) -> None:
-        real_total = float(em.get("total_act_power", 0.0))
         with self._lock:
-            self._ema = real_total if self._ema is None else EMA_ALPHA * real_total + (1 - EMA_ALPHA) * self._ema
             self._em = copy.deepcopy(em)
             self._consumed = False
+            self._unreachable = False
 
-    def consume(self) -> tuple[Optional[dict], bool]:
+    def mark_unreachable(self) -> None:
         with self._lock:
+            self._unreachable = True
+
+    def consume(self) -> tuple[Optional[dict], str]:
+        """Returns (em_copy, state) where state is 'fresh', 'consumed', or 'unreachable'."""
+        with self._lock:
+            if self._unreachable:
+                return None, "unreachable"
             if self._em is None or self._consumed:
-                return None, False
+                return None, "consumed"
             self._consumed = True
-            return copy.deepcopy(self._em), True
+            return copy.deepcopy(self._em), "fresh"
 
     def peek_em(self) -> Optional[dict]:
         with self._lock:
             return copy.deepcopy(self._em)
-
-    @property
-    def ema(self) -> Optional[float]:
-        with self._lock:
-            return self._ema
 
 
 snapshot = MeterSnapshot()
 
 
 def on_every_5_seconds(em_data: dict) -> None:
-    real_total = em_data.get("total_act_power", 0.0)
-    phase_a = em_data.get("a_act_power", 0.0)
-    phase_b = em_data.get("b_act_power", 0.0)
-    phase_c = em_data.get("c_act_power", 0.0)
     log.info(
-        "[5s DATA] Real Total: %.1fW (A: %.1fW, B: %.1fW, C: %.1fW)  EMA: %.1fW",
-        real_total, phase_a, phase_b, phase_c, snapshot.ema or 0.0,
+        "[5s DATA] Real Total: %.1fW (A: %.1fW, B: %.1fW, C: %.1fW)",
+        em_data.get("total_act_power", 0.0),
+        em_data.get("a_act_power", 0.0),
+        em_data.get("b_act_power", 0.0),
+        em_data.get("c_act_power", 0.0),
     )
 
 
-def calculate_new_total_power(real_total: float) -> float:
-    ema = snapshot.ema
-    return ema if ema is not None else real_total
-
-
-def patch_em_dict(em_data: dict) -> None:
-    if "total_act_power" not in em_data:
-        return
-    old_total = float(em_data["total_act_power"])
-    new_total = float(calculate_new_total_power(old_total))
-    diff = new_total - old_total
-    em_data["total_act_power"] = round(new_total, 2)
-    phase_keys = [k for k in ("a_act_power", "b_act_power", "c_act_power") if k in em_data]
-    if phase_keys:
-        if old_total != 0.0:
-            for key in phase_keys:
-                share = float(em_data[key]) / old_total
-                em_data[key] = round(float(em_data[key]) + diff * share, 2)
-        else:
-            per_phase = diff / len(phase_keys)
-            for key in phase_keys:
-                em_data[key] = round(float(em_data[key]) + per_phase, 2)
-
-
-def _zero_power_fields(em_data: dict) -> None:
-    for key in _POWER_KEYS:
-        if key in em_data:
-            em_data[key] = 0.0
-
-
 def _apply_snapshot_to_em(em_data: dict) -> None:
-    cached_em, is_fresh = snapshot.consume()
-    if not is_fresh:
-        _zero_power_fields(em_data)
-        log.debug("[CACHE] Already consumed this cycle — returning zero power")
-    else:
-        patch_em_dict(cached_em)
+    cached_em, state = snapshot.consume()
+    if state == "unreachable":
+        em_data.update(_UNREACHABLE_EM)
+    elif state == "consumed":
+        em_data.update(_ZERO_EM)
+    else:  # fresh
         for key in _POWER_KEYS:
             if key in cached_em:
                 em_data[key] = cached_em[key]
@@ -152,6 +127,8 @@ def five_second_worker():
             on_every_5_seconds(em)
         except Exception as e:
             log.error("[5s POLL ERROR] Failed to query Shelly: %s", e)
+            snapshot.mark_unreachable()
+            on_every_5_seconds(_UNREACHABLE_EM)
 
         elapsed = time.monotonic() - start_time
         time.sleep(max(0.1, LOG_INTERVAL - elapsed))
@@ -168,10 +145,9 @@ _HOP_BY_HOP = frozenset({
 @app.route("/<path:path>", methods=["GET", "POST"])
 def http_proxy(path):
     if path == "rpc/EM.GetStatus":
-        cached = snapshot.peek_em()
-        if cached is not None:
-            _apply_snapshot_to_em(cached)
-            return jsonify(cached), 200
+        em = snapshot.peek_em() or copy.deepcopy(_UNREACHABLE_EM)
+        _apply_snapshot_to_em(em)
+        return jsonify(em), 200
 
     target_url = f"http://{REAL_SHELLY_IP}/{path}"
     forward_headers = {k: v for k, v in request.headers if k.lower() not in _HOP_BY_HOP}
@@ -208,4 +184,5 @@ def http_proxy(path):
 
 if __name__ == "__main__":
     threading.Thread(target=five_second_worker, daemon=True).start()
+
     app.run(host="0.0.0.0", port=HTTP_PORT)
