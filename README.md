@@ -1,3 +1,10 @@
+**Install script**
+
+```sh
+sudo ./install.sh script.py → User=user (or whoever called sudo) is added
+sudo -i then ./install.sh script.py (no SUDO_USER) → User= line is omitted, runs as root
+```
+
 **Start Emulator**
 
 ```sh
